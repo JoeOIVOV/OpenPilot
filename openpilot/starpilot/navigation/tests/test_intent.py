@@ -1,0 +1,289 @@
+from openpilot.starpilot.navigation.wire import navigation_envelope
+from types import SimpleNamespace as NS
+from typing import cast
+
+import pytest
+
+from openpilot.cereal import messaging, log
+from openpilot.common.constants import CV
+from openpilot.starpilot.navigation.intent import current_instruction, turn_desire, cruise_ceiling, turn_speed
+
+
+NOW = 20_000_000_000
+
+
+@pytest.mark.parametrize('modifier,target_mph,decel,settling', [('right', 14., .75, 20.), ('sharpLeft', 10., .45, 8.)])
+def test_slowdown_slider_preserves_default_target_and_braking_envelope(modifier, target_mph, decel, settling):
+  target = target_mph * CV.MPH_TO_MS
+  maneuver = NS(maneuverType='turn', maneuverModifier=modifier, distanceMeters=settling + 100.)
+  ceilings = [turn_speed(maneuver, 0., percent) for percent in range(101)]
+  assert all(ceiling is not None for ceiling in ceilings)
+  ceilings = cast(list[float], ceilings)
+  assert all(a >= b for a, b in zip(ceilings, ceilings[1:], strict=False))
+  assert ceilings[0] == pytest.approx((target ** 2 + 2 * 100.) ** .5)
+  assert ceilings[50] == turn_speed(maneuver, 0.) == pytest.approx((target ** 2 + 2 * decel * 100.) ** .5)
+  assert ceilings[100] == pytest.approx((target ** 2 + decel * 100.) ** .5)
+  for bad in (True, -1, 101, float('nan'), None, '0'):
+    assert turn_speed(maneuver, 0., cast(int, bad)) == ceilings[50]
+  maneuver.distanceMeters = settling
+  assert all(turn_speed(maneuver, 0., percent) == target for percent in (0, 50, 100))
+
+
+@pytest.fixture
+def sm():
+  class SM(dict):
+    valid = dict.fromkeys(('starpilotNavigation', 'deviceState', 'carState', 'carControl'), True)
+    alive = dict(valid)
+    logMonoTime = dict.fromkeys(valid, NOW)
+  instruction = NS(maneuverType='turn', maneuverModifier='right', distanceMeters=30.)
+  nav = NS(enabled=True, controlValid=True, status='guiding', sessionId='producer', revision='one', frameMonoTime=NOW,
+           startedMonoTime=10_000_000_000, locationMonoTime=NOW, instruction=instruction, nextManeuver=instruction)
+  nav.version = 2
+  return SM(starpilotNavigation=NS(navigation=nav), deviceState=NS(started=True, startedMonoTime=10_000_000_000),
+            carState=NS(canValid=True, canTimeout=False, gearShifter='drive', vEgo=5., standstill=False, leftBlinker=False,
+                        rightBlinker=True, leftBlindspot=False, rightBlindspot=False, gasPressed=False, brakePressed=False),
+            carControl=NS(latActive=True, longActive=True))
+
+
+def test_signal_turn_and_existing_desire_preserved(sm):
+  assert turn_desire(sm, NOW, log.Desire.none, supported=True) == log.Desire.turnRight
+  assert turn_desire(sm, NOW, log.Desire.laneChangeLeft, supported=True) == log.Desire.laneChangeLeft
+  assert turn_desire(sm, NOW, log.Desire.none, supported=False) == log.Desire.none
+  sm['carState'].rightBlinker = False
+  assert turn_desire(sm, NOW, log.Desire.none, supported=True) == log.Desire.none
+
+
+@pytest.mark.parametrize('field,value', [('standstill', True), ('rightBlindspot', True), ('leftBlinker', True),
+                                        ('vEgo', 14.), ('gearShifter', 'reverse'), ('canValid', False), ('canTimeout', True)])
+def test_no_turn_without_vehicle_admission(sm, field, value):
+  setattr(sm['carState'], field, value)
+  assert turn_desire(sm, NOW, log.Desire.none, supported=True) == log.Desire.none
+
+
+@pytest.mark.parametrize('field,value', [('controlValid', False), ('enabled', False), ('frameMonoTime', NOW-3_000_000_000),
+                                        ('locationMonoTime', NOW+1), ('startedMonoTime', 1), ('sessionId', '')])
+def test_stale_previous_drive_and_disabled_nav_are_inert(sm, field, value):
+  setattr(sm['starpilotNavigation'].navigation, field, value)
+  assert current_instruction(sm, NOW) is None
+
+
+@pytest.mark.parametrize("percent", [0, 33, 50, 75, 100])
+def test_turn_distance_advances_between_fixes(sm, percent):
+  cp = NS(openpilotLongitudinalControl=True, passive=False, dashcamOnly=False, minSteerSpeed=0.)
+  nav = sm['starpilotNavigation'].navigation
+  nav.instruction.distanceMeters = 130.
+  sm['carState'].vEgo = 12.
+  nav.locationMonoTime = NOW - 500_000_000
+  target = cruise_ceiling(sm, cp, NOW, 30., slowdown_percent=percent)
+  nav.instruction.distanceMeters = 124.
+  assert target == pytest.approx(turn_speed(nav.instruction, 0., percent))
+  nav.locationMonoTime = NOW - 3_000_000_000
+  assert cruise_ceiling(sm, cp, NOW, 30., slowdown_percent=percent) is None
+
+
+def test_far_signal_is_available_for_lane_selection(sm):
+  from openpilot.starpilot.navigation.intent import matching_turn_signal
+  cs = sm['carState']
+  cs.vEgo = 58 / 3.6
+  nav = sm['starpilotNavigation'].navigation
+  nav.instruction.distanceMeters = 181.
+  assert not matching_turn_signal(sm, NOW, supported=True)
+  nav.instruction.distanceMeters = 20.
+  assert matching_turn_signal(sm, NOW, supported=True)
+  assert turn_desire(sm, NOW, log.Desire.none, supported=True) == log.Desire.none
+  cs.vEgo, nav.instruction.distanceMeters = 42 / 3.6, 63.
+  assert matching_turn_signal(sm, NOW, supported=True)
+
+
+def test_turn_ceiling_and_override(sm):
+  cp = NS(openpilotLongitudinalControl=True, passive=False, dashcamOnly=False, minSteerSpeed=0.)
+  expected = ((14 * CV.MPH_TO_MS) ** 2 + 2 * .75 * (30 - 20)) ** .5
+  assert cruise_ceiling(sm, cp, NOW, 20.) == pytest.approx(expected)
+  sm['carState'].gasPressed = True
+  assert cruise_ceiling(sm, cp, NOW, 20.) is None
+  sm['carState'].gasPressed = False
+  cp.openpilotLongitudinalControl = False
+  assert cruise_ceiling(sm, cp, NOW, 20.) is None
+
+
+@pytest.mark.parametrize('kind,modifier,mph', [('turn', 'left', 14), ('turn', 'sharpRight', 10), ('turn', 'uturn', 5),
+                                             ('roundabout', 'right', 12), ('fork', 'right', None)])
+def test_turn_target_matches_dom_table(kind, modifier, mph):
+  result = turn_speed(NS(maneuverType=kind, maneuverModifier=modifier, distanceMeters=8.), 0.)
+  assert result == pytest.approx(mph * CV.MPH_TO_MS) if mph is not None else result is None
+
+
+def test_new_event_roundtrip_keeps_route_and_control_evidence():
+  message = messaging.new_message('starpilotNavigation')
+  message.starpilotNavigation = navigation_envelope({'sessionId': 'owner', 'frameMonoTime': NOW, 'startedMonoTime': 10_000_000_000,
+                                    'enabled': True, 'revision': 'one', 'controlValid': True, 'status': 'guiding',
+                                    'instruction': {'text': 'Turn right', 'maneuverType': 'turn', 'maneuverModifier': 'right', 'distanceMeters': 30.},
+                                    'route': [{'latitude': 1., 'longitude': 2.}], 'locationMonoTime': NOW})
+  with log.Event.from_bytes(message.to_bytes()) as received:
+    assert received.which() == 'starpilotNavigation'
+    assert received.starpilotNavigation.navigation.route[0].latitude == 1.
+    assert received.starpilotNavigation.navigation.controlValid
+
+
+def test_native_planner_navigation_cap_and_default_equivalence():
+  import numpy as np
+  from unittest.mock import patch
+  from opendbc.car.hyundai.interface import CarInterface
+  from opendbc.car.hyundai.values import CAR
+  from openpilot.selfdrive.controls.lib.longitudinal_planner import LongitudinalPlanner
+  from openpilot.starpilot.longitudinal.tests.test_conditional_handoff import Frame, NOW as FRAME_NOW, DRIVE
+
+  cp = CarInterface.get_non_essential_params(CAR.HYUNDAI_IONIQ_6)
+  cp.openpilotLongitudinalControl = True
+  baseline, absent, guided = (LongitudinalPlanner(cp, init_v=20.) for _ in range(3))
+  changed = False
+  for tick in range(40):
+    frame = Frame()
+    now = FRAME_NOW + tick * 50_000_000
+    frame['carState'].vEgo = 20.
+    frame['carState'].gearShifter = 'drive'
+    frame.logMonoTime = dict.fromkeys(frame, now)
+    with patch('openpilot.selfdrive.controls.lib.longitudinal_planner.navigation_ceiling', return_value=None):
+      baseline.update(frame, now_ns=now)
+    absent.update(frame, now_ns=now)
+    assert baseline.output_a_target == absent.output_a_target
+    np.testing.assert_array_equal(baseline.mpc.params, absent.mpc.params)
+    nav = messaging.new_message('starpilotNavigation')
+    nav.starpilotNavigation = navigation_envelope({'enabled': True, 'controlValid': True, 'status': 'guiding', 'sessionId': 'test',
+                              'revision': 'one', 'frameMonoTime': now, 'startedMonoTime': DRIVE, 'locationMonoTime': now,
+                              'instruction': {'maneuverType': 'turn', 'maneuverModifier': 'right', 'distanceMeters': 20.}})
+    frame['starpilotNavigation'] = nav.starpilotNavigation
+    frame.logMonoTime['starpilotNavigation'] = now
+    frame.valid['starpilotNavigation'] = frame.alive['starpilotNavigation'] = True
+    guided.update(frame, now_ns=now)
+    assert guided.output_a_target <= baseline.output_a_target
+    changed |= guided.output_a_target < baseline.output_a_target
+  assert changed
+
+
+def test_turn_stop_hold_reuses_planner_stop_until_standstill(sm, tmp_path):
+  from openpilot.common.params import Params
+  from openpilot.starpilot.navigation.intent import TurnIntent
+  params = Params(str(tmp_path))
+  params.put_bool('AutomaticTurnInitiation', True, block=True)
+  owner = TurnIntent(params)
+  assert owner.guidance is not None
+  assert owner.guidance.sample(NOW)
+  owner.steering_capable = True
+  sm['longitudinalPlan'] = NS(modelMonoTime=NOW, shouldStop=False)
+  sm.logMonoTime['longitudinalPlan'] = NOW
+  sm.valid['longitudinalPlan'] = sm.alive['longitudinalPlan'] = True
+  def sample(model_stop=False):
+    return owner.select(sm, NOW, log.Desire.none, supported=True, model_stop=model_stop)
+  assert sample() == log.Desire.turnRight
+  sm['longitudinalPlan'].shouldStop = True
+  assert sample() == log.Desire.none
+  sm['longitudinalPlan'].shouldStop = False
+  sm['starpilotNavigation'].navigation.revision = 'favorite-added'
+  assert sample() == log.Desire.none
+  sm['carState'].standstill = True
+  assert sample() == log.Desire.none
+  sm['carState'].standstill = False
+  assert sample() == log.Desire.turnRight
+  assert sample(model_stop=True) == log.Desire.none
+  sm.valid['longitudinalPlan'] = False
+  assert sample() == log.Desire.none
+
+
+@pytest.mark.parametrize("one_per_signal", [True, False])
+@pytest.mark.parametrize("left", [True, False])
+def test_turn_lane_then_turn_on_one_signal(sm, left, one_per_signal, monkeypatch):
+  from openpilot.selfdrive.controls.lib.desire_helper import DesireHelper
+  from openpilot.starpilot.navigation.intent import TurnIntent, matching_turn_signal
+  from openpilot.starpilot.lateral.lane_change_preferences import LaneChangePolicy
+  cs = sm['carState']
+  cs.leftBlinker, cs.rightBlinker = left, not left
+  cs.steeringPressed, cs.steeringTorque = False, 0.
+  cs.vEgo = 21 * CV.MPH_TO_MS
+  sm['starpilotNavigation'].navigation.instruction.maneuverModifier = 'left' if left else 'right'
+  sm['longitudinalPlan'] = NS(modelMonoTime=NOW, shouldStop=False)
+  sm.logMonoTime['longitudinalPlan'] = NOW
+  sm.valid['longitudinalPlan'] = sm.alive['longitudinalPlan'] = True
+  owner = TurnIntent()
+  monkeypatch.setattr(owner, 'guidance', NS(sample=lambda *args, **kwargs: True))
+  owner.steering_capable = True
+  helper = DesireHelper(LaneChangePolicy(auto_lane_change=True, auto_delay_s=.1, one_per_signal=one_per_signal))
+  def select():
+    return owner.select(sm, NOW, helper.desire, supported=True, model_stop=False,
+                        waiting_for_lane=helper.waiting_for_lane(cs))
+  def update(clear):
+    helper.update(cs, True, 0., auto_evidence=clear, engaged=True, navigation_turn=True,
+                  route_turn=matching_turn_signal(sm, NOW, supported=True))
+  assert select() == log.Desire.none
+  update(False)
+  update(False)
+  assert helper.lane_change_state == log.LaneChangeState.preLaneChange
+  cs.leftBlindspot, cs.rightBlindspot = left, not left
+  for _ in range(4):
+    update(True)
+  assert helper.auto_status == 'blindspotBlocked'
+  assert select() == log.Desire.none
+  cs.leftBlindspot = cs.rightBlindspot = False
+  update(True)
+  assert helper.auto_status == 'waitingForDelay'
+  update(True)
+  assert select() == (log.Desire.laneChangeLeft if left else log.Desire.laneChangeRight)
+  for _ in range(15):
+    update(True)
+  assert helper.lane_change_state == log.LaneChangeState.off
+  assert select() == (log.Desire.turnLeft if left else log.Desire.turnRight)
+
+
+@pytest.mark.parametrize('modifier', ['left', 'right'])
+@pytest.mark.parametrize('mph', [25., 35., 45., 50., 55., 65., 75.])
+def test_ordinary_turn_onset_scales_with_speed_and_keeps_final_target(modifier, mph):
+  target, cruise = 14 * CV.MPH_TO_MS, mph * CV.MPH_TO_MS
+  old_onset = 8 + (cruise ** 2 - target ** 2)
+  new_onset = 20 + (cruise ** 2 - target ** 2) / 1.5
+  maneuver = NS(maneuverType='turn', maneuverModifier=modifier, distanceMeters=old_onset)
+  assert turn_speed(maneuver, 0.) > cruise
+  maneuver.distanceMeters = new_onset
+  assert turn_speed(maneuver, 0.) == pytest.approx(cruise)
+  assert new_onset < old_onset
+  if mph == 50.:
+    assert .19 < new_onset / 1609.344 < .21
+  elif mph >= 65.:
+    assert new_onset > .3 * 1609.344  # High-speed braking needs more than a fixed 0.2-mile cap.
+  for distance in (20., 8., 0.):
+    maneuver.distanceMeters = distance
+    assert turn_speed(maneuver, 0.) == pytest.approx(target)
+    assert turn_speed(maneuver, 10.) == pytest.approx(10.)
+
+
+@pytest.mark.parametrize('kind,modifier,mph', [('turn', 'sharpLeft', 10.), ('turn', 'sharpRight', 10.),
+                                             ('turn', 'uturn', 5.), ('roundabout', 'right', 12.)])
+def test_tight_turn_approaches_keep_the_original_margin(kind, modifier, mph):
+  maneuver = NS(maneuverType=kind, maneuverModifier=modifier, distanceMeters=100.)
+  assert turn_speed(maneuver, 0.) == pytest.approx(((mph * CV.MPH_TO_MS) ** 2 + .9 * 92.) ** .5)
+
+
+def test_native_navigation_approach_has_braking_capacity_without_changing_cruise_or_jerk():
+  from unittest.mock import patch
+  from opendbc.car.hyundai.interface import CarInterface
+  from opendbc.car.hyundai.values import CAR
+  from openpilot.selfdrive.controls.lib import longitudinal_planner as module
+  from openpilot.starpilot.longitudinal.tests.test_conditional_handoff import Frame, NOW as FRAME_NOW, DRIVE
+  cp = CarInterface.get_non_essential_params(CAR.HYUNDAI_IONIQ_6)
+  cp.openpilotLongitudinalControl = True
+  for response in (None, 'eco', 'standard', 'sport'):
+    for guided in (False, True):
+      planner = module.LongitudinalPlanner(cp, init_v=20.)
+      for tick in range(30):
+        frame = Frame()
+        now = FRAME_NOW + tick * 50_000_000
+        frame['carState'].vEgo = 20.
+        frame['carState'].gearShifter = 'drive'
+        frame.logMonoTime = dict.fromkeys(frame, now)
+        with patch.object(module, 'navigation_ceiling', return_value=10. if guided else None), \
+             patch.object(module, 'get_cruise_accel', wraps=module.get_cruise_accel) as cruise:
+          planner.update(frame, now_ns=now, drive_id=DRIVE, traffic_mode=False, global_braking_response=response)
+        if guided:
+          assert cruise.call_args.kwargs['base_brake_floor'] <= -1.
+          assert planner.a_cruise >= -max(1., {'sport': 2.4, 'standard': 1.2}.get(response, 0.))
+        else:
+          assert cruise.call_args.kwargs['base_brake_floor'] == -{None: .5, 'eco': .6, 'standard': 1.2, 'sport': 2.4}[response]

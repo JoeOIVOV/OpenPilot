@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+from opendbc.can import CANParser
+from opendbc.car import Bus
+from opendbc.car.structs import RadarData
+from opendbc.car.toyota.values import CAR, DBC, ToyotaFlags, ARS510_RADAR_CAR
+from opendbc.car.toyota.ars510_acc_target import RadarInterface as Ars510AccRadarInterface
+from opendbc.car.interfaces import RadarInterfaceBase
+
+
+def _create_radar_can_parser(CP):
+  if CP.flags & ToyotaFlags.TSS2:
+    RADAR_A_MSGS = list(range(0x180, 0x190))
+    RADAR_B_MSGS = list(range(0x190, 0x1a0))
+  else:
+    RADAR_A_MSGS = list(range(0x210, 0x220))
+    RADAR_B_MSGS = list(range(0x220, 0x230))
+
+  msg_a_n = len(RADAR_A_MSGS)
+  msg_b_n = len(RADAR_B_MSGS)
+  messages = list(zip(RADAR_A_MSGS + RADAR_B_MSGS, [20] * (msg_a_n + msg_b_n), strict=True))
+
+  messages.append(('STATUS_MSG', 10))
+
+  return CANParser(DBC[CP.carFingerprint][Bus.radar], messages, 1)
+
+
+class RadarInterface(RadarInterfaceBase):
+  def __init__(self, CP):
+    super().__init__(CP)
+    self.cluster = None
+    if CP.carFingerprint == CAR.TOYOTA_CAMRY and not CP.radarUnavailable:
+      from opendbc.car.toyota.cluster_radar import ClusterRadarInterface
+      self.cluster = ClusterRadarInterface(CP)
+      self.rcp = None
+      return
+    self.ars510 = None
+    if CP.carFingerprint in ARS510_RADAR_CAR and CP.flags & ToyotaFlags.ARS510_RADAR and not CP.radarUnavailable:
+      self.ars510 = Ars510AccRadarInterface(CP)
+      self.rcp = None
+      return
+    if CP.flags & ToyotaFlags.TSS2:
+      self.RADAR_A_MSGS = list(range(0x180, 0x190))
+      self.RADAR_B_MSGS = list(range(0x190, 0x1a0))
+    else:
+      self.RADAR_A_MSGS = list(range(0x210, 0x220))
+      self.RADAR_B_MSGS = list(range(0x220, 0x230))
+
+    self.valid_cnt = {key: 0 for key in self.RADAR_A_MSGS}
+
+    self.rcp = None if CP.radarUnavailable else _create_radar_can_parser(CP)
+    self.trigger_msg = self.RADAR_B_MSGS[-1]
+    self.updated_messages = set()
+
+  def update(self, can_strings):
+    if self.cluster is not None:
+      return self.cluster.update(can_strings)
+    if self.ars510 is not None:
+      return self.ars510.update(can_strings)
+    if self.rcp is None:
+      return super().update(None)
+
+    vls = self.rcp.update(can_strings)
+    self.updated_messages.update(vls)
+
+    if self.trigger_msg not in self.updated_messages:
+      return None
+
+    rr = self._update(self.updated_messages)
+    self.updated_messages.clear()
+
+    return rr
+
+  def _update(self, updated_messages):
+    ret = RadarData()
+    if not self.rcp.can_valid:
+      ret.errors.canError = True
+
+    status = self.rcp.vl['STATUS_MSG']
+    pre_fault = status['RADAR_PRE_FAULT']
+    # Legacy pre-warning can rise on an empty road before the documented dirty-radar threshold.
+    legacy_pre_warning = (not self.CP.flags & ToyotaFlags.TSS2 and pre_fault == 3 and
+                          status['INVALID_COUNTER'] < 2659)
+    if status['RADAR_STATUS'] != 1 or pre_fault != 0 and not legacy_pre_warning:
+      ret.errors.radarUnavailableTemporary = True
+
+    for ii in sorted(updated_messages):
+      if ii in self.RADAR_A_MSGS:
+        cpt = self.rcp.vl[ii]
+
+        if cpt['LONG_DIST'] >= 255 or cpt['NEW_TRACK']:
+          self.valid_cnt[ii] = 0    # reset counter
+        if cpt['VALID'] and cpt['LONG_DIST'] < 255:
+          self.valid_cnt[ii] += 1
+        else:
+          self.valid_cnt[ii] = max(self.valid_cnt[ii] - 1, 0)
+
+        score = self.rcp.vl[ii+16]['SCORE']
+        # print ii, self.valid_cnt[ii], score, cpt['VALID'], cpt['LONG_DIST'], cpt['LAT_DIST']
+
+        # radar point only valid if it's a valid measurement and score is above 50
+        if cpt['VALID'] or (score > 50 and cpt['LONG_DIST'] < 255 and self.valid_cnt[ii] > 0):
+          if ii not in self.pts or cpt['NEW_TRACK']:
+            self.pts[ii] = RadarData.RadarPoint()
+            self.pts[ii].trackId = self.track_id
+            self.track_id += 1
+          self.pts[ii].dRel = cpt['LONG_DIST']  # from front of car
+          self.pts[ii].yRel = -cpt['LAT_DIST']  # in car frame's y axis, left is positive
+          self.pts[ii].vRel = cpt['REL_SPEED']
+        else:
+          if ii in self.pts:
+            del self.pts[ii]
+
+    ret.points = list(self.pts.values())
+    return ret
