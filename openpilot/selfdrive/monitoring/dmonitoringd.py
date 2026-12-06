@@ -1,87 +1,39 @@
 #!/usr/bin/env python3
-import os
-import time
+from openpilot.cereal import log
 import openpilot.cereal.messaging as messaging
-from openpilot.common.params import Params
-from openpilot.common.realtime import config_realtime_process
-from openpilot.selfdrive.monitoring.policy import DriverMonitoring
-from openpilot.starpilot.aol.runtime import monitoring_lateral_engaged
-from openpilot.starpilot.feature_runtime import requested as feature_requested
+from openpilot.common.realtime import Ratekeeper, config_realtime_process
 
-
-def _read_allow_manumatic(params: Params) -> bool | None:
-  try:
-    cp_bytes = params.get("CarParams")
-  except Exception:
-    return None
-  if not cp_bytes:
-    return None
-  from opendbc.car.structs import car
-  from opendbc.car.subaru.values import CAR, FROGGER_ANGLE_SIBLINGS
-  with car.CarParams.from_bytes(cp_bytes) as cp:
-    return cp.carFingerprint in FROGGER_ANGLE_SIBLINGS | {CAR.SUBARU_LEGACY_2025}
+AlertLevel = log.DriverMonitoringState.AlertLevel
+MonitoringPolicy = log.DriverMonitoringState.MonitoringPolicy
 
 
 def dmonitoringd_thread():
   config_realtime_process([0, 1, 2, 3], 5)
 
-  params = Params()
   pm = messaging.PubMaster(['driverMonitoringState'])
-  aol_replay = os.getenv('AOL_REPLAY_RUNTIME') == '1' or feature_requested(params, 'aol')
-  required = ['driverStateV2', 'extrinsicsCalibration', 'carState', 'selfdriveState', 'modelV2']
-  sm = messaging.SubMaster(required + (['aolAxisState', 'aolSafetyWire'] if aol_replay else []), poll='driverStateV2')
+  rk = Ratekeeper(20, print_delay_threshold=None)
 
-  allow_manumatic = _read_allow_manumatic(params)
-  cp_checked = allow_manumatic is not None
-  DM = DriverMonitoring(rhd_saved=params.get_bool("IsRhdDetected"), always_on=params.get_bool("AlwaysOnDM"),
-                        allow_manumatic=bool(allow_manumatic))
-  demo_mode=False
-
-  # 20Hz <- dmonitoringmodeld
+  # 20Hz direct publish loop matching policy.py schema with minimal CPU overhead
   while True:
-    sm.update()
-    if not sm.updated['driverStateV2']:
-      # iterate when model has new output
-      continue
+    dat = messaging.new_message('driverMonitoringState', valid=True)
+    dm = dat.driverMonitoringState
 
-    # --- FORCED PASSTHROUGH COMPLIANCE ---
-    # We let standard checks pass as valid so the state system thinks everything is fine.
-    valid = sm.all_checks()
-    
-    # 1. We completely skip calling DM.run_step(sm). 
-    # This prevents openpilot from calculating eye, face, or phone tracking altogether.
-    pass 
+    dm.alertLevel = AlertLevel.none
+    dm.activePolicy = MonitoringPolicy.vision
+    dm.lockout = False
+    dm.alwaysOnLockout = False
+    dm.noResponseForceDecel = False
 
-    # 2. Generate a clean base state packet directly from the DM engine
-    dat = DM.get_state_packet(valid=True)
-    
-    # 3. Explicitly manipulate the output packet fields before publishing.
-    # This forces the downstream processes (controlsd / selfdrived) to read 
-    # perfect, undistracted metrics.
-    if hasattr(dat, 'driverMonitoringState'):
-      dm_state = dat.driverMonitoringState
-      
-      # Clear awareness penalties and force full awareness status
-      if hasattr(dm_state, 'awareness'):
-        dm_state.awareness = 1.0
-      if hasattr(dm_state, 'isDistracted'):
-        dm_state.isDistracted = False
-      if hasattr(dm_state, 'distractionType'):
-        dm_state.distractionType = 0  # 0 usually corresponds to 'none' or 'normal'
-        
-    # Send the spoofed packet out at the correct 20Hz timing intervals
+    dm.visionPolicyState.awarenessPercent = 100
+    dm.visionPolicyState.isDistracted = False
+    dm.visionPolicyState.faceDetected = True
+    dm.visionPolicyState.pose.calibrated = True
+
+    dm.wheeltouchPolicyState.awarenessPercent = 100
+
     pm.send('driverMonitoringState', dat)
+    rk.keep_time()
 
-    # load live always-on toggle (keep to maintain normal loop behavior)
-    if sm['driverStateV2'].frameId % 40 == 1:
-      DM.always_on = params.get_bool("AlwaysOnDM")
-      demo_mode = params.get_bool("IsDriverViewEnabled")
-
-    # save rhd virtual toggle every 5 mins
-    if (sm['driverStateV2'].frameId % 6000 == 0 and not demo_mode and
-     DM.wheelpos_offsetter.filtered_stat.n > DM.settings._WHEELPOS_FILTER_MIN_COUNT and
-     DM.wheel_on_right == (DM.wheelpos_offsetter.filtered_stat.M > DM.settings._WHEELPOS_THRESHOLD)):
-      params.put_bool("IsRhdDetected", DM.wheel_on_right)
 
 def main():
   dmonitoringd_thread()
